@@ -1,162 +1,220 @@
-Update: April 27, 2026.
+# Clicky Course Workspaces
 
-Hi there! I'm Farza, the guy that made Clicky.
+Clicky Course Workspaces is a product fork of [farzaa/clicky](https://github.com/farzaa/clicky): a native macOS learning companion that keeps Clicky's menu-bar, push-to-talk, screen-aware cursor magic, then adds student-specific course grounding.
 
-The existing codebase remains open source. Tinker with it, make it yours, start a company out of it, do whatever you want I don't mind. But, for all the new stuff I'm hacking on, gonna keep it private. To get the latest Clicky, you can go [here](https://www.heyclicky.com/).
+The goal is simple: a student points Clicky at a real course folder, opens their slides/PDFs/notes/homework, and asks what is going on. Clicky answers from the course context, shows the source it used, and can point, highlight, or sketch a compact whiteboard when that helps.
 
-I also tweeted about this [here](https://x.com/FarzaTV/status/2043402737828962489).
+## What Changed
 
-Go crazy with this repo!! It's an MIT license.
+This fork keeps the original Clicky shape:
 
-# Hi, this is Clicky.
-It's an AI teacher that lives as a buddy next to your cursor. It can see your screen, talk to you, and even point at stuff. Kinda like having a real teacher next to you.
+- menu-bar-only macOS app
+- global push-to-talk
+- screen capture on demand
+- cursor overlay and pointing loop
+- Claude + ElevenLabs + transcription through a Cloudflare Worker
 
-Download it [here](https://www.clicky.so/) for free.
+It adds the course workspace product layer:
 
-Here's the [original tweet](https://x.com/FarzaTV/status/2041314633978659092) that kinda blew up for a demo for more context.
+- course folder onboarding from the notch
+- drag-and-drop course setup and document ingestion
+- local `.clicky-course/` memory beside the student's files
+- OKF-ready course memory bundle and inspectable markdown index
+- learner profile memory for style, pace, quiz preference, Canvas hints, and tutoring mode
+- command dock that wraps the Mac safe-area/notch band
+- source cards with course citations, snippets, previews, and related-source links
+- screen annotation and compact whiteboard loops
+- current-work continuity for edited PDFs/images/assignments
+- Canvas-ready context stores and API request builders
+- visible Dock/Show cursor control in the menu-bar panel
+- debug logging and local build/run scripts for repeatable development
 
-![Clicky — an ai buddy that lives on your mac](clicky-demo.gif)
+## Product Behavior
 
-This is the open-source version of Clicky for those that want to hack on it, build their own features, or just see how it works under the hood.
+The intended student flow:
 
-## Get started with Claude Code
+1. Launch Clicky Course.
+2. Choose or drop a course folder.
+3. Clicky creates `.clicky-course/` next to the course files.
+4. Add slides, PDFs, notes, assignments, or readings by dropping them into the folder or onto Clicky.
+5. Open course material and ask with push-to-talk.
+6. Clicky answers from course memory first, using the visible screen as an anchor rather than the whole answer.
+7. When useful, Clicky shows a source card, points at the relevant area, or draws a small whiteboard/explanation.
 
-The fastest way to get this running is with [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+The UX should stay small and native. This is not meant to become a dashboard, LMS clone, or generic chat window.
 
-Once you get Claude running, paste this:
-
-```
-Hi Claude.
-
-Clone https://github.com/farzaa/clicky.git into my current directory.
-
-Then read the CLAUDE.md. I want to get Clicky running locally on my Mac.
-
-Help me set up everything — the Cloudflare Worker with my own API keys, the proxy URLs, and getting it building in Xcode. Walk me through it.
-```
-
-That's it. It'll clone the repo, read the docs, and walk you through the whole setup. Once you're running you can just keep talking to it — build features, fix bugs, whatever. Go crazy.
-
-## Manual setup
-
-If you want to do it yourself, here's the deal.
+## Running Locally
 
 ### Prerequisites
 
-- macOS 14.2+ (for ScreenCaptureKit)
+- macOS 14.2+
 - Xcode 15+
-- Node.js 18+ (for the Cloudflare Worker)
-- A [Cloudflare](https://cloudflare.com) account (free tier works)
-- API keys for: [Anthropic](https://console.anthropic.com), [AssemblyAI](https://www.assemblyai.com), [ElevenLabs](https://elevenlabs.io)
+- Node.js 18+
+- Cloudflare account
+- API keys for Anthropic, AssemblyAI, and ElevenLabs
 
-### 1. Set up the Cloudflare Worker
+### Build and Run the App
 
-The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
+The easiest local path is the project script:
 
-```bash
-cd worker
-npm install
+```sh
+./script/build_and_run.sh --course-folder /Users/jon/Documents/Test
 ```
 
-Now add your secrets. Wrangler will prompt you to paste each one:
+That builds the app, signs it for local development, installs it to:
 
-```bash
+```text
+~/Applications/Clicky Course.app
+```
+
+and launches it with the selected course folder.
+
+To point the app at a different Worker for your own API credits:
+
+```sh
+CLICKY_WORKER_BASE_URL="https://your-worker.workers.dev" ./script/build_and_run.sh --course-folder /path/to/course
+```
+
+The build script writes `ClickyWorkerBaseURL` into the built app before signing.
+
+### Xcode
+
+You can also open the project directly:
+
+```sh
+open leanring-buddy.xcodeproj
+```
+
+Use the `leanring-buddy` scheme. The name is inherited from upstream Clicky.
+
+## Worker and API Keys
+
+The app does not ship raw API keys. It talks to the Worker, and the Worker talks to Anthropic, AssemblyAI, and ElevenLabs.
+
+Worker routes:
+
+- `POST /chat` -> Anthropic Messages API
+- `POST /tts` -> ElevenLabs text-to-speech
+- `POST /transcribe-token` -> short-lived AssemblyAI streaming token
+
+Set secrets with Wrangler:
+
+```sh
+cd worker
+npm install
 npx wrangler secret put ANTHROPIC_API_KEY
 npx wrangler secret put ASSEMBLYAI_API_KEY
 npx wrangler secret put ELEVENLABS_API_KEY
 ```
 
-For the ElevenLabs voice ID, open `wrangler.toml` and set it there (it's not sensitive):
+Set the non-secret ElevenLabs voice ID in `worker/wrangler.toml`:
 
 ```toml
 [vars]
-ELEVENLABS_VOICE_ID = "your-voice-id-here"
+ELEVENLABS_VOICE_ID = "your-voice-id"
 ```
 
-Deploy it:
+Deploy:
 
-```bash
+```sh
 npx wrangler deploy
 ```
 
-It'll give you a URL like `https://your-worker-name.your-subdomain.workers.dev`. Copy that.
+For local Worker development, create `worker/.dev.vars` with your own values. That file is ignored by git. A safe template lives at `worker/.dev.vars.example`.
 
-### 2. Run the Worker locally (for development)
+## Demo Course
 
-If you want to test changes to the Worker without deploying:
+There is a tiny local demo course generator:
 
-```bash
-cd worker
-npx wrangler dev
+```sh
+script/demo_course.sh play
 ```
 
-This starts a local server (usually `http://localhost:8787`) that behaves exactly like the deployed Worker. You'll need to create a `.dev.vars` file in the `worker/` directory with your keys:
+It creates `demo/Clicky Demo Course`, seeds course materials, adds local Canvas-like context, runs Clicky, marks a homework PDF, and opens it.
 
-```
-ANTHROPIC_API_KEY=<your-anthropic-api-key>
-ASSEMBLYAI_API_KEY=<your-assemblyai-api-key>
-ELEVENLABS_API_KEY=<your-elevenlabs-api-key>
-ELEVENLABS_VOICE_ID=<your-elevenlabs-voice-id>
-```
+Then ask:
 
-Then update the proxy URLs in the Swift code to point to `http://localhost:8787` instead of the deployed Worker URL while developing. Grep for `clicky-proxy` to find them all.
-
-### 3. Update the proxy URLs in the app
-
-The app has the Worker URL hardcoded in a few places. Search for `your-worker-name.your-subdomain.workers.dev` and replace it with your Worker URL:
-
-```bash
-grep -r "clicky-proxy" leanring-buddy/
+```text
+Clicky, what am I doing wrong here?
 ```
 
-You'll find it in:
-- `CompanionManager.swift` — Claude chat + ElevenLabs TTS
-- `AssemblyAIStreamingTranscriptionProvider.swift` — AssemblyAI token endpoint
+More demo commands are documented in [docs/DEMO_COURSE.md](docs/DEMO_COURSE.md).
 
-### 4. Open in Xcode and run
+## Project Map
 
-```bash
-open leanring-buddy.xcodeproj
+Important app files:
+
+- `leanring-buddy/CompanionManager.swift` - central voice, turn, overlay, source-card, drawing, and docking state
+- `leanring-buddy/CompanionPanelView.swift` - menu-bar panel UI
+- `leanring-buddy/MenuBarPanelManager.swift` - AppKit menu-bar panel and command dock window management
+- `leanring-buddy/OverlayWindow.swift` - full-screen cursor/annotation/source overlay
+- `leanring-buddy/CourseWorkspaceStore.swift` - course workspace state, ingestion, continuity, learner memory, and source matching
+- `leanring-buddy/CourseMemoryReader.swift` - reads `.clicky-course/` memory back into grounding context
+- `leanring-buddy/CourseOKFBundleWriter.swift` - writes OKF-ready markdown/index bundles
+- `leanring-buddy/CourseNotchOnboardingView.swift` - notch-first course onboarding flow
+- `leanring-buddy/CourseCommandDockView.swift` - compact command dock UI
+- `leanring-buddy/CourseSourceCardView.swift` - source citation and preview UI
+- `leanring-buddy/CourseScreenAnnotation.swift` - annotation and whiteboard data models
+- `leanring-buddy/CourseCanvasContextStore.swift` and `CourseCanvasSyncService.swift` - Canvas-ready local context and API sync support
+
+Worker files:
+
+- `worker/src/index.ts` - Cloudflare Worker proxy
+- `worker/wrangler.toml` - Worker config and non-secret vars
+- `worker/.dev.vars.example` - local env template with placeholders only
+
+Docs and scripts:
+
+- `docs/CLICKY_COURSE_WORKSPACES_GOAL.md` - product direction and implementation stance
+- `docs/DEMO_COURSE.md` - demo workflow
+- `script/build_and_run.sh` - local build/install/run helper
+- `script/demo_course.sh` - demo course orchestration
+- `script/create_demo_course.swift` - demo material generator
+
+## Development Notes
+
+The fork currently tracks the product branch:
+
+```sh
+git checkout feature/course-workspaces
 ```
 
-In Xcode:
-1. Select the `leanring-buddy` scheme (yes, the typo is intentional, long story)
-2. Set your signing team under Signing & Capabilities
-3. Hit **Cmd + R** to build and run
+Useful checks:
 
-The app will appear in your menu bar (not the dock). Click the icon to open the panel, grant the permissions it asks for, and you're good.
-
-### Permissions the app needs
-
-- **Microphone** — for push-to-talk voice capture
-- **Accessibility** — for the global keyboard shortcut (Control + Option)
-- **Screen Recording** — for taking screenshots when you use the hotkey
-- **Screen Content** — for ScreenCaptureKit access
-
-## Architecture
-
-If you want the full technical breakdown, read `CLAUDE.md`. But here's the short version:
-
-**Menu bar app** (no dock icon) with two `NSPanel` windows — one for the control panel dropdown, one for the full-screen transparent cursor overlay. Push-to-talk streams audio over a websocket to AssemblyAI, sends the transcript + screenshot to Claude via streaming SSE, and plays the response through ElevenLabs TTS. Claude can embed `[POINT:x,y:label:screenN]` tags in its responses to make the cursor fly to specific UI elements across multiple monitors. All three APIs are proxied through a Cloudflare Worker.
-
-## Project structure
-
-```
-leanring-buddy/          # Swift source (yes, the typo stays)
-  CompanionManager.swift    # Central state machine
-  CompanionPanelView.swift  # Menu bar panel UI
-  ClaudeAPI.swift           # Claude streaming client
-  ElevenLabsTTSClient.swift # Text-to-speech playback
-  OverlayWindow.swift       # Blue cursor overlay
-  AssemblyAI*.swift         # Real-time transcription
-  BuddyDictation*.swift     # Push-to-talk pipeline
-worker/                  # Cloudflare Worker proxy
-  src/index.ts              # Three routes: /chat, /tts, /transcribe-token
-CLAUDE.md                # Full architecture doc (agents read this)
+```sh
+xcodebuild test \
+  -project leanring-buddy.xcodeproj \
+  -scheme leanring-buddy \
+  -configuration Debug \
+  -derivedDataPath build/DerivedData \
+  -destination 'platform=macOS,arch=arm64' \
+  PRODUCT_BUNDLE_IDENTIFIER=com.jon.clicky.courseworkspaces \
+  ENABLE_DEBUG_DYLIB=NO \
+  CODE_SIGN_IDENTITY=- \
+  CODE_SIGNING_ALLOWED=YES \
+  CODE_SIGNING_REQUIRED=YES
 ```
 
-## Contributing
+Local diagnostics are written to:
 
-PRs welcome. If you're using Claude Code, it already knows the codebase — just tell it what you want to build and point it at `CLAUDE.md`.
+```text
+~/Library/Logs/Clicky/permissions.log
+```
 
-Got feedback? DM me on X [@farzatv](https://x.com/farzatv).
+Ignored local-only paths include:
+
+- `worker/.dev.vars`
+- `.codex/`
+- `build/`
+- `demo/`
+- Xcode `xcuserdata`
+- `worker/node_modules/`
+
+## Source of Truth
+
+This fork started from upstream Clicky and should preserve its best qualities: fast push-to-talk, low visible chrome, cursor presence, and playful screen-aware teaching.
+
+The course-specific spec and build direction live in:
+
+- [docs/CLICKY_COURSE_WORKSPACES_GOAL.md](docs/CLICKY_COURSE_WORKSPACES_GOAL.md)
+- [docs/DEMO_COURSE.md](docs/DEMO_COURSE.md)
