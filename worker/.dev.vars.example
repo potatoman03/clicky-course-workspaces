@@ -1,0 +1,4 @@
+ANTHROPIC_API_KEY=<your-anthropic-api-key>
+ASSEMBLYAI_API_KEY=<your-assemblyai-api-key>
+ELEVENLABS_API_KEY=<your-elevenlabs-api-key>
+ELEVENLABS_VOICE_ID=<your-elevenlabs-voice-id>

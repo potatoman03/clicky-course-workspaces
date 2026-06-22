@@ -19,7 +19,14 @@ struct AssemblyAIStreamingTranscriptionProviderError: LocalizedError {
 final class AssemblyAIStreamingTranscriptionProvider: BuddyTranscriptionProvider {
     /// URL for the Cloudflare Worker endpoint that returns a short-lived
     /// AssemblyAI streaming token. The real API key never leaves the server.
-    private static let tokenProxyURL = "https://your-worker-name.your-subdomain.workers.dev/transcribe-token"
+    private static var tokenProxyURL: URL {
+        let baseURL = AppBundleConfiguration
+            .stringValue(forKey: "ClickyWorkerBaseURL")?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            ?? "https://clicky-proxy.potatoman03.workers.dev"
+
+        return URL(string: "\(baseURL)/transcribe-token")!
+    }
 
     let displayName = "AssemblyAI"
     let requiresSpeechRecognitionPermission = false
@@ -41,7 +48,8 @@ final class AssemblyAIStreamingTranscriptionProvider: BuddyTranscriptionProvider
     ) async throws -> any BuddyStreamingTranscriptionSession {
         // Fetch a fresh temporary token from the proxy before each session
         let temporaryToken = try await fetchTemporaryToken()
-        print("🎙️ AssemblyAI: fetched temporary token (\(temporaryToken.prefix(20))...)")
+        print("🎙️ AssemblyAI: fetched temporary token")
+        ClickyDebugLog.write("assembly token fetched chars=\(temporaryToken.count)")
 
         let session = AssemblyAIStreamingTranscriptionSession(
             apiKey: nil,
@@ -59,14 +67,16 @@ final class AssemblyAIStreamingTranscriptionProvider: BuddyTranscriptionProvider
 
     /// Calls the Cloudflare Worker to get a short-lived AssemblyAI token.
     private func fetchTemporaryToken() async throws -> String {
-        var request = URLRequest(url: URL(string: Self.tokenProxyURL)!)
+        var request = URLRequest(url: Self.tokenProxyURL)
         request.httpMethod = "POST"
+        ClickyDebugLog.write("assembly token request url=\(Self.tokenProxyURL.host ?? "unknown")")
 
         let (data, response) = try await URLSession.shared.data(for: request)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+        ClickyDebugLog.write("assembly token response status=\(statusCode) bytes=\(data.count)")
 
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode) else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
             let body = String(data: data, encoding: .utf8) ?? "unknown"
             throw AssemblyAIStreamingTranscriptionProviderError(
                 message: "Failed to fetch AssemblyAI token (HTTP \(statusCode)): \(body)"
@@ -136,6 +146,10 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     private var activeTurnTranscriptText = ""
     private var storedTurnTranscriptsByOrder: [Int: StoredTurnTranscript] = [:]
     private var explicitFinalTranscriptDeadlineWorkItem: DispatchWorkItem?
+    private var totalAudioBytesSent = 0
+    private var totalAudioChunksSent = 0
+    private var hasLoggedFirstAudioChunk = false
+    private var hasRequestedSessionClose = false
 
     init(
         apiKey: String?,
@@ -168,14 +182,14 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
 
         let webSocketTask = urlSession.webSocketTask(with: websocketRequest)
         self.webSocketTask = webSocketTask
-        webSocketTask.resume()
-
-        receiveNextMessage()
+        ClickyDebugLog.write("assembly websocket opening host=\(websocketURL.host ?? "unknown") path=\(websocketURL.path)")
 
         try await withCheckedThrowingContinuation { continuation in
-            stateQueue.async {
+            stateQueue.sync {
                 self.readyContinuation = continuation
             }
+            webSocketTask.resume()
+            receiveNextMessage()
         }
     }
 
@@ -185,10 +199,27 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
             return
         }
 
+        let peakAmplitude = audioPCM16Data.withUnsafeBytes { rawBuffer -> Int32 in
+            let samples = rawBuffer.bindMemory(to: Int16.self)
+            return samples.reduce(Int32(0)) { currentPeak, sample in
+                max(currentPeak, abs(Int32(sample)))
+            }
+        }
+
         sendQueue.async { [weak self] in
             guard let self, let webSocketTask = self.webSocketTask else { return }
+            self.totalAudioBytesSent += audioPCM16Data.count
+            self.totalAudioChunksSent += 1
+
+            if !self.hasLoggedFirstAudioChunk {
+                self.hasLoggedFirstAudioChunk = true
+                print("[AssemblyAI] 🔈 First audio chunk: \(audioPCM16Data.count) bytes, peak amplitude: \(peakAmplitude)")
+                ClickyDebugLog.write("assembly first audio chunk bytes=\(audioPCM16Data.count) peak=\(peakAmplitude)")
+            }
+
             webSocketTask.send(.data(audioPCM16Data)) { [weak self] error in
                 if let error {
+                    ClickyDebugLog.write("assembly send error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
                     self?.failSession(with: error)
                 }
             }
@@ -196,6 +227,8 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     }
 
     func requestFinalTranscript() {
+        let audioDurationSeconds = Double(totalAudioBytesSent) / (Self.targetSampleRate * 2.0)
+        ClickyDebugLog.write("assembly final requested chunks=\(totalAudioChunksSent) bytes=\(totalAudioBytesSent) seconds=\(String(format: "%.1f", audioDurationSeconds))")
         stateQueue.async {
             guard !self.hasDeliveredFinalTranscript else { return }
             self.isAwaitingExplicitFinalTranscript = true
@@ -206,13 +239,14 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     }
 
     func cancel() {
+        ClickyDebugLog.write("assembly cancel")
         stateQueue.async {
+            self.hasRequestedSessionClose = true
             self.explicitFinalTranscriptDeadlineWorkItem?.cancel()
             self.explicitFinalTranscriptDeadlineWorkItem = nil
         }
 
         sendJSONMessage(["type": "Terminate"])
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
     }
 
     private func receiveNextMessage() {
@@ -240,6 +274,7 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     }
 
     private func handleIncomingTextMessage(_ text: String) {
+        ClickyDebugLog.write("assembly message type=\(Self.messageTypeDescription(from: text)) chars=\(text.count)")
         guard let messageData = text.data(using: .utf8) else { return }
 
         do {
@@ -247,11 +282,13 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
 
             switch envelope.type.lowercased() {
             case "begin":
+                ClickyDebugLog.write("assembly begin")
                 resolveReadyContinuationIfNeeded(with: .success(()))
             case "turn":
                 let turnMessage = try JSONDecoder().decode(TurnMessage.self, from: messageData)
                 handleTurnMessage(turnMessage)
             case "termination":
+                ClickyDebugLog.write("assembly termination")
                 resolveReadyContinuationIfNeeded(with: .success(()))
                 stateQueue.async {
                     if self.isAwaitingExplicitFinalTranscript && !self.hasDeliveredFinalTranscript {
@@ -369,6 +406,8 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
         hasDeliveredFinalTranscript = true
         explicitFinalTranscriptDeadlineWorkItem?.cancel()
         explicitFinalTranscriptDeadlineWorkItem = nil
+        hasRequestedSessionClose = true
+        ClickyDebugLog.write("assembly final delivered chars=\(transcriptText.count) text=\"\(Self.debugExcerpt(transcriptText))\"")
         onFinalTranscriptReady(transcriptText)
         sendJSONMessage(["type": "Terminate"])
     }
@@ -392,16 +431,23 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
     private func failSession(with error: Error) {
         resolveReadyContinuationIfNeeded(with: .failure(error))
         stateQueue.async {
+            if self.hasRequestedSessionClose {
+                ClickyDebugLog.write("assembly close ignored error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
+                return
+            }
+
             let latestTranscriptText = self.bestAvailableTranscriptText()
 
             if self.isAwaitingExplicitFinalTranscript
                 && !self.hasDeliveredFinalTranscript
                 && !latestTranscriptText.isEmpty {
                 print("[AssemblyAI] ⚠️ WebSocket error during active session, delivering partial transcript as fallback: \(error.localizedDescription)")
+                ClickyDebugLog.write("assembly error fallback final error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
                 self.deliverFinalTranscriptIfNeeded(latestTranscriptText)
                 return
             }
             print("[AssemblyAI] ❌ Session failed with error: \(error.localizedDescription)")
+            ClickyDebugLog.write("assembly failed error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
 
             self.onError(error)
         }
@@ -416,6 +462,26 @@ private final class AssemblyAIStreamingTranscriptionSession: NSObject, BuddyStre
         }
 
         return latestTranscriptText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func messageTypeDescription(from text: String) -> String {
+        guard let messageData = text.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(MessageEnvelope.self, from: messageData) else {
+            return "unknown"
+        }
+
+        return envelope.type
+    }
+
+    private static func debugExcerpt(_ text: String, maxLength: Int = 96) -> String {
+        let singleLineText = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\"", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard singleLineText.count > maxLength else { return singleLineText }
+        let endIndex = singleLineText.index(singleLineText.startIndex, offsetBy: maxLength)
+        return String(singleLineText[..<endIndex]) + "..."
     }
 
     private func resolveReadyContinuationIfNeeded(with result: Result<Void, Error>) {

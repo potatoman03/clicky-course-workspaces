@@ -20,12 +20,13 @@ All API keys live on a Cloudflare Worker proxy — nothing sensitive ships in th
 - **Screen Capture**: ScreenCaptureKit (macOS 14.2+), multi-monitor support
 - **Voice Input**: Push-to-talk via `AVAudioEngine` + pluggable transcription-provider layer. System-wide keyboard shortcut via listen-only CGEvent tap.
 - **Element Pointing**: Claude embeds `[POINT:x,y:label:screenN]` tags in responses. The overlay parses these, maps coordinates to the correct monitor, and animates the blue cursor along a bezier arc to the target.
+- **Course Workspaces**: The fork adds a course-first setup mode that moves out of the status-item dropdown and into a hardware-notch-anchored top dock. Students choose or drop a course folder, add course materials, grant access, then start Clicky from a compact surface positioned from macOS `NSScreen` safe-area and auxiliary notch geometry. Do not draw a fake notch in the onboarding UI. After setup, a small command dock can appear in the same top safe-area region so students can drop new files into the active course without reopening onboarding. The selected folder creates a local `.clicky-course/` workspace with OKF-ready folders, a manifest, learner profile, source map, student notes, and Canvas context. The live tutor prompt receives lightweight course grounding from this workspace, including PDF/text previews, saved Clicky drawing notes, and synced Canvas due dates when available, and shows a relevance-gated source card near the cursor only when a plausible course match exists. Canvas access tokens live in Keychain; `.clicky-course/` stores only portable course metadata. The product direction is tracked in `docs/CLICKY_COURSE_WORKSPACES_GOAL.md`, which references the canonical product spec.
 - **Concurrency**: `@MainActor` isolation, async/await throughout
 - **Analytics**: PostHog via `ClickyAnalytics.swift`
 
-### API Proxy (Cloudflare Worker)
+### API Boundaries
 
-The app never calls external APIs directly. All requests go through a Cloudflare Worker (`worker/src/index.ts`) that holds the real API keys as secrets.
+AI, speech, and voice requests go through a Cloudflare Worker (`worker/src/index.ts`) that holds the real API keys as secrets. Canvas requests are the exception: the app calls the student's Canvas host directly using a user-provided access token stored in Keychain.
 
 | Route | Upstream | Purpose |
 |-------|----------|---------|
@@ -46,17 +47,31 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 
 **Shared URLSession for AssemblyAI**: A single long-lived `URLSession` is shared across all AssemblyAI streaming sessions (owned by the provider, not the session). Creating and invalidating a URLSession per session corrupts the OS connection pool and causes "Socket is not connected" errors after a few rapid reconnections.
 
-**Transient Cursor Mode**: When "Show Clicky" is off, pressing the hotkey fades in the cursor overlay for the duration of the interaction (recording → response → TTS → optional pointing), then fades it out automatically after 1 second of inactivity.
+**Docked Cursor Loop**: In the course fork, Clicky should feel like it lives in the top bar. Push-to-talk and typed command-dock asks wake the cursor overlay for the active tutor loop (recording/typed ask → response → TTS → optional pointing/source/drawing), then the cursor hops back into the visible command dock when it is open, the hardware-notch top safe-area home on notched Macs, or the normal menu-bar status item only as a fallback. Keep this behavior independent of the old hidden "Show Clicky" toggle.
 
 ## Key Files
 
 | File | Lines | Purpose |
 |------|-------|---------|
 | `leanring_buddyApp.swift` | ~89 | Menu bar app entry point. Uses `@NSApplicationDelegateAdaptor` with `CompanionAppDelegate` which creates `MenuBarPanelManager` and starts `CompanionManager`. No main window — the app lives entirely in the status bar. |
-| `CompanionManager.swift` | ~1026 | Central state machine. Owns dictation, shortcut monitoring, screen capture, Claude API, ElevenLabs TTS, and overlay management. Tracks voice state (idle/listening/processing/responding), conversation history, model selection, and cursor visibility. Coordinates the full push-to-talk → screenshot → Claude → TTS → pointing pipeline. |
-| `MenuBarPanelManager.swift` | ~243 | NSStatusItem + custom NSPanel lifecycle. Creates the menu bar icon, manages the floating companion panel (show/hide/position), installs click-outside-to-dismiss monitor. |
-| `CompanionPanelView.swift` | ~761 | SwiftUI panel content for the menu bar dropdown. Shows companion status, push-to-talk instructions, model picker (Sonnet/Opus), permissions UI, DM feedback button, and quit button. Dark aesthetic using `DS` design system. |
-| `OverlayWindow.swift` | ~881 | Full-screen transparent overlay hosting the blue cursor, response text, waveform, and spinner. Handles cursor animation, element pointing with bezier arcs, multi-monitor coordinate mapping, and fade-out transitions. |
+| `CompanionManager.swift` | ~1557 | Central state machine. Owns dictation, typed command-dock asks, shortcut monitoring, screen capture, active screen context capture, Claude API, ElevenLabs TTS, course workspace state, interactive source-card pin/preview/open/dismiss state, supporting-source opening, screen annotation/whiteboard state, cursor menu-bar docking target state, cursor dock-home scheduling/completion cleanup, drawing undo, and overlay mouse routing. Tracks voice state (idle/listening/processing/responding), conversation history, model selection, and cursor visibility. Coordinates the full push-to-talk/typed ask → screenshot → course-grounded Claude prompt → TTS → pointing/drawing/whiteboard → dock-home pipeline, with system rules that make course workspace context override generic screen-helper behavior. |
+| `ClickyNotifications.swift` | ~17 | Shared app-local notification names for transient Clicky panel surfaces, including the menu panel and command dock. |
+| `MenuBarPanelManager.swift` | ~1085 | NSStatusItem + custom NSPanel lifecycle. Creates the menu bar icon, manages the floating companion panel (show/hide/position), installs click-outside-to-dismiss monitor, switches first-run setup into a hardware-notch-anchored dock, publishes visible-command-dock/notch/status-item cursor dock-back targets in that order, keeps a transient catch pulse at the actual cursor landing frame, and owns the post-onboarding command dock panel including transient watched-folder confirmations. Both top surfaces use `NSScreen.safeAreaInsets`, `auxiliaryTopLeftArea`, `auxiliaryTopRightArea`, and display-bound horizontal anchoring rather than drawing a fake notch. |
+| `CompanionPanelPresentation.swift` | ~31 | Shared presentation mode enum for compact menu-bar dropdown vs notch onboarding dock sizing. |
+| `CompanionPanelView.swift` | ~981 | SwiftUI panel content. Renders the top-center notch onboarding dock during setup, then returns to the compact menu bar dropdown with course shelf, drawing/whiteboard pin-undo-save-clear controls, companion status, push-to-talk instructions, model picker (Sonnet/Opus), permissions UI, and quit button. Dark aesthetic using `DS` design system. |
+| `CourseNotchOnboardingView.swift` | ~424 | Clean first-run course setup dock positioned under the Mac hardware notch by `MenuBarPanelManager`. Shows one focused stage, one primary action, subtle progress dots, drag/drop lanes for folders/files, and permission progression without a dropdown-card feel or a drawn fake notch. Keep shadows tight and low-opacity so the dock feels like a light glass HUD, not a heavy gray card. |
+| `CourseActiveScreenContext.swift` | ~458 | Lightweight AppKit/CoreGraphics/Accessibility reader for the active app/window/document title. Falls back to the top non-Clicky window when the command dock is key, then turns window titles plus bounded Accessibility page/document hints into retrieval hints so Preview/PDF source cards can cite the visible page when available. |
+| `CourseWorkspaceStore.swift` | ~3100 | Local course workspace model and store. Handles course folder selection, batch drag/drop file URLs, first-file-drop course setup, material file picking, duplicate/update/reference-aware ingestion, watched-folder refresh via FSEvents, `.clicky-course/` directory creation, OKF-ready starter files, source-map records, spec-aligned ingestion states (`added`, `text ready`, `preview ready`, `linked`, `complete`) with legacy state decoding, recent-source activity, page/slide source snippets, cached PDF page thumbnails, matched phrases, and relevance reasons for source cards, active screen hints, active-document matching, persisted active workspace state, local PDF/text previews, stop-word-filtered source ranking, stricter relevance-gated source-card candidate selection with record-specific course-memory summaries, supporting cross-source course connections, honest saved-reference cards for unsupported files, Canvas connection/sync state, learner-profile updates, drawing/whiteboard visual-note saves, course-memory open/refresh/rename/export/reset actions, and a course-grounding prompt layer with learning-intent modes for live lecture explanation, visual explanation, concept connection, practice checks, and exam/coursework prep. |
+| `CourseCommandDockView.swift` | ~396 | Compact SwiftUI command dock shown near the top safe-area/notch after setup. Lets students ask a typed screen/course question, drop files into the active course, choose files, reopen the course panel, open the pinned source card from the ask lane, see the next synced Canvas due item or exam while the ask field is empty, open that Canvas item when a URL exists, or dismiss the dock without turning Clicky into a dashboard. |
+| `CourseWorkspacePanelSection.swift` | ~646 | Compact SwiftUI course shelf inside the menu bar panel. Lets students choose a course folder, drop course documents, open the command dock, see source count/status, recent source rows including saved references, switch course folders, open the course folder, open/refresh/rename course memory, access export/reset actions, and expand a sparse Canvas setup without exposing indexing internals. Shows the folder-watching state and next filtered Canvas due item once a course is active. |
+| `CourseLearnerProfileStore.swift` | ~223 | Course-local learner preference updater. Detects clear student signals such as visual explanations, step-by-step depth, quizzing, and analogy preferences, then rewrites readable `learner-profile.md` before the next grounded prompt. |
+| `CourseCanvasContextStore.swift` | ~393 | Token-free Canvas context persistence. Writes `.clicky-course/canvas/context.json`, Canvas README, OKF Canvas index, connection/sync/error/disconnect states, shared future-due filtering/sorting for Canvas items, and prompt summaries for upcoming work. |
+| `CourseCanvasSyncService.swift` | ~337 | Canvas REST sync client and Keychain token store. Fetches Canvas course and paginated assignment metadata directly from the student's Canvas host using a user-provided token; filters stale due dates so only real upcoming work is saved into portable course context. |
+| `CourseMemoryReader.swift` | ~253 | Reads local course-memory files for grounded tutor prompts, including learner-profile text, selected OKF concept snippets, record-specific source-card summaries, page/slide snippet fallbacks, and recent saved Clicky drawing notes. |
+| `CourseOKFBundleWriter.swift` | ~588 | Writes the local course-memory bundle under `.clicky-course/okf/`, including OKF v0.1-style frontmatter on indexes/logs, `manifest.json`, source group indexes, concept documents, page/slide snippets, saved file references, Canvas/student-note links, metadata, citations, update logs, and ingestion-state promotion once local course memory is written. |
+| `CourseSourceCardView.swift` | ~434 | Interactive SwiftUI source card shown near the cursor when an answer is grounded in the active course workspace. Supports compact page-aware citations, a confidence chip, an expanded "Why this source" explanation, matched-text callouts, larger fit-to-view cached PDF page thumbnails, readable scrollable snippets, a compact "Connects to" supporting-source row, explicit source opening, pinning, supporting-source opening, and dismissal without turning the whole overlay into a blocking panel. |
+| `CourseScreenAnnotation.swift` | ~76 | Lightweight model for screen drawing/highlighting annotations and compact whiteboards emitted by Clicky tutor responses, including callout, highlight, arrow, underline, circle, label, and dependency-path mark types. |
+| `OverlayWindow.swift` | ~1638 | Full-screen transparent overlay hosting the blue cursor, response text, waveform, spinner, interactive course source cards, lightweight screen annotations, compact tutor whiteboards, and a tiny overlay drawing control strip for pin/undo/save/clear. Uses a pass-through hosting view plus explicit mouse-event toggles so empty overlay regions and passive drawings stay click-through while source-card and drawing controls remain usable. Handles cursor animation, element pointing with bezier arcs, menu-bar dock-back animation with a visible landing hop and completion handshake, multi-monitor coordinate mapping, primitive drawing marks for highlights/callouts/arrows/underlines/circles/labels/dependency paths, whiteboard rendering, and fade-out transitions. |
 | `CompanionResponseOverlay.swift` | ~217 | SwiftUI view for the response text bubble and waveform displayed next to the cursor in the overlay. |
 | `CompanionScreenCaptureUtility.swift` | ~132 | Multi-monitor screenshot capture using ScreenCaptureKit. Returns labeled image data for each connected display. |
 | `BuddyDictationManager.swift` | ~866 | Push-to-talk voice pipeline. Handles microphone capture via `AVAudioEngine`, provider-aware permission checks, keyboard/button dictation sessions, transcript finalization, shortcut parsing, contextual keyterms, and live audio-level reporting for waveform feedback. |
@@ -79,6 +94,13 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 ## Build & Run
 
 ```bash
+# Codex/local loop. Builds into project-local DerivedData, launches Clicky,
+# and verifies the menu-bar process is alive.
+./script/build_and_run.sh --verify
+
+# Use the project's normal signing settings instead of unsigned local builds.
+CLICKY_XCODE_SIGNING=enabled ./script/build_and_run.sh
+
 # Open in Xcode
 open leanring-buddy.xcodeproj
 
@@ -88,7 +110,7 @@ open leanring-buddy.xcodeproj
 # deprecated onChange warning in OverlayWindow.swift. Do NOT attempt to fix these.
 ```
 
-**Do NOT run `xcodebuild` from the terminal** — it invalidates TCC (Transparency, Consent, and Control) permissions and the app will need to re-request screen recording, accessibility, etc.
+The run script disables code signing by default because this fork may not have a local Mac Development certificate for the upstream team ID. For permission-sensitive manual testing, prefer Xcode once the signing team is set, since changing bundle/signing identity can affect macOS privacy prompts.
 
 ## Cloudflare Worker
 

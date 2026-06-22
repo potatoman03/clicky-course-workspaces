@@ -23,8 +23,8 @@ class ClaudeAPI {
         // transient -1200 (errSSLPeerHandshakeFail) errors with large image payloads.
         // Disable URL/cookie caching to avoid storing responses or credentials on disk.
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 300
+        config.timeoutIntervalForRequest = 240
+        config.timeoutIntervalForResource = 420
         config.waitsForConnectivity = true
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -39,7 +39,7 @@ class ClaudeAPI {
     private func makeAPIRequest() -> URLRequest {
         var request = URLRequest(url: apiURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 120
+        request.timeoutInterval = 240
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return request
     }

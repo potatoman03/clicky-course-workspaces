@@ -20,7 +20,7 @@ enum PermissionRequestPresentationDestination: Equatable {
 class WindowPositionManager {
     private static var hasAttemptedAccessibilitySystemPromptDuringCurrentLaunch = false
     private static var hasAttemptedScreenRecordingSystemPromptDuringCurrentLaunch = false
-    private static let hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey = "com.learningbuddy.hasPreviouslyConfirmedScreenRecordingPermission"
+    static let hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey = "com.learningbuddy.hasPreviouslyConfirmedScreenRecordingPermission"
 
     /// Returns true when the Mac currently has more than one connected display.
     /// Uses AppKit's screen list, which is available without ScreenCaptureKit's
@@ -34,6 +34,17 @@ class WindowPositionManager {
     /// Returns true if the app has Accessibility permission.
     static func hasAccessibilityPermission() -> Bool {
         AXIsProcessTrusted()
+    }
+
+    static func accessibilityPermissionNeedsRelaunch(hasPermissionNow: Bool) -> Bool {
+        false
+    }
+
+    static func resolvedAccessibilityPermission(
+        hasAccessibilityPermissionNow: Bool,
+        wasGrantedEarlierInCurrentSession: Bool
+    ) -> Bool {
+        hasAccessibilityPermissionNow
     }
 
     /// Presents exactly one permission path per tap: the system prompt on the first
@@ -51,6 +62,7 @@ class WindowPositionManager {
             return .alreadyGranted
         case .systemPrompt:
             hasAttemptedAccessibilitySystemPromptDuringCurrentLaunch = true
+            NSApp.activate(ignoringOtherApps: true)
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         case .systemSettings:
@@ -73,6 +85,16 @@ class WindowPositionManager {
         NSWorkspace.shared.activateFileViewerSelecting([appURL])
     }
 
+    /// The name students should look for in Privacy settings for this build.
+    static var runningAppPermissionDisplayName: String {
+        if let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+           !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return displayName
+        }
+
+        return Bundle.main.bundleURL.deletingPathExtension().lastPathComponent
+    }
+
     // MARK: - Screen Recording Permission
 
     /// Returns true if Screen Recording permission is granted.
@@ -82,6 +104,26 @@ class WindowPositionManager {
             UserDefaults.standard.set(true, forKey: hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey)
         }
         return hasScreenRecordingPermissionNow
+    }
+
+    static func screenRecordingPermissionNeedsRelaunch(hasPermissionNow: Bool) -> Bool {
+        false
+    }
+
+    static func screenRecordingPermissionNeedsRelaunch(
+        hasPermissionNow: Bool,
+        pendingRelaunchLaunchID: String?,
+        currentLaunchID: String
+    ) -> Bool {
+        false
+    }
+
+    static func permissionNeedsRelaunch(
+        hasPermissionNow: Bool,
+        pendingRelaunchLaunchID: String?,
+        currentLaunchID: String
+    ) -> Bool {
+        false
     }
 
     /// Returns true when the app should proceed with session launch without showing
@@ -100,6 +142,21 @@ class WindowPositionManager {
         hasPreviouslyConfirmedScreenRecordingPermission: Bool
     ) -> Bool {
         hasScreenRecordingPermissionNow || hasPreviouslyConfirmedScreenRecordingPermission
+    }
+
+    static func resolvedScreenRecordingPermission(
+        hasScreenRecordingPermissionNow: Bool,
+        wasGrantedEarlierInCurrentSession: Bool
+    ) -> Bool {
+        hasScreenRecordingPermissionNow
+    }
+
+    static func resolvedScreenRecordingPermission(
+        hasScreenRecordingPermissionNow: Bool,
+        wasGrantedEarlierInCurrentSession: Bool,
+        hasPreviouslyConfirmedScreenRecordingPermission: Bool
+    ) -> Bool {
+        hasScreenRecordingPermissionNow
     }
 
     static func clearPreviouslyConfirmedScreenRecordingPermission() {
@@ -121,6 +178,7 @@ class WindowPositionManager {
             return .alreadyGranted
         case .systemPrompt:
             hasAttemptedScreenRecordingSystemPromptDuringCurrentLaunch = true
+            NSApp.activate(ignoringOtherApps: true)
             _ = CGRequestScreenCaptureAccess()
         case .systemSettings:
             openScreenRecordingSettings()
@@ -133,6 +191,23 @@ class WindowPositionManager {
     static func openScreenRecordingSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    static func relaunchApp() {
+        let appURL = Bundle.main.bundleURL
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+
+        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, error in
+            if let error {
+                print("⚠️ Clicky: Failed to relaunch from \(appURL.path): \(error)")
+                return
+            }
+
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     static func permissionRequestPresentationDestination(

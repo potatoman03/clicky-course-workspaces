@@ -5,4 +5,7 @@ worker/.dev.vars
 build/
 releases/
 .claude/
+.codex/
 coding-plans/
+demo/
+*.xcuserdatad/

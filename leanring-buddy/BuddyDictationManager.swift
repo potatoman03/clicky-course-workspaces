@@ -212,6 +212,7 @@ private enum BuddyDictationStartSource {
 private struct BuddyDictationDraftCallbacks {
     let updateDraftText: (String) -> Void
     let submitDraftText: (String) -> Void
+    let emptyTranscript: () -> Void
 }
 
 @MainActor
@@ -276,6 +277,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     private var contextualKeyterms: [String] = []
     private var lastRecordedAudioPowerSampleDate = Date.distantPast
     private var activePermissionRequestTask: Task<Bool, Never>?
+    private var hasLoggedFirstTranscriptUpdate = false
+    private var hasLoggedFirstAudioPowerSample = false
     /// Timestamp of the last completed permission request, used to debounce
     /// rapid follow-up requests that arrive before macOS updates its cache.
     private var lastPermissionRequestCompletedAt: Date?
@@ -294,13 +297,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     func startPersistentDictationFromMicrophoneButton(
         currentDraftText: String,
         updateDraftText: @escaping (String) -> Void,
-        submitDraftText: @escaping (String) -> Void
+        submitDraftText: @escaping (String) -> Void,
+        emptyTranscript: @escaping () -> Void = {}
     ) async {
         await startPushToTalk(
             startSource: .microphoneButton,
             currentDraftText: currentDraftText,
             updateDraftText: updateDraftText,
             submitDraftText: submitDraftText,
+            emptyTranscript: emptyTranscript,
             shouldAutomaticallySubmitFinalDraftOnStop: false
         )
     }
@@ -308,13 +313,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     func startPushToTalkFromKeyboardShortcut(
         currentDraftText: String,
         updateDraftText: @escaping (String) -> Void,
-        submitDraftText: @escaping (String) -> Void
+        submitDraftText: @escaping (String) -> Void,
+        emptyTranscript: @escaping () -> Void = {}
     ) async {
         await startPushToTalk(
             startSource: .keyboardShortcut,
             currentDraftText: currentDraftText,
             updateDraftText: updateDraftText,
             submitDraftText: submitDraftText,
+            emptyTranscript: emptyTranscript,
             shouldAutomaticallySubmitFinalDraftOnStop: currentDraftText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty
@@ -379,14 +386,17 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         currentDraftText: String,
         updateDraftText: @escaping (String) -> Void,
         submitDraftText: @escaping (String) -> Void,
+        emptyTranscript: @escaping () -> Void,
         shouldAutomaticallySubmitFinalDraftOnStop: Bool
     ) async {
         guard !isDictationInProgress else { return }
 
         print("🎙️ BuddyDictationManager: start requested (\(startSource))")
+        ClickyDebugLog.write("voice start requested source=\(startSource) provider=\(transcriptionProvider.displayName) micStatus=\(AVCaptureDevice.authorizationStatus(for: .audio))")
 
         if needsInitialPermissionPrompt {
             print("🎙️ BuddyDictationManager: requesting initial permissions")
+            ClickyDebugLog.write("voice permissions prompt needed source=\(startSource)")
             NSApplication.shared.activate(ignoringOtherApps: true)
 
             do {
@@ -406,16 +416,19 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         guard await requestMicrophoneAndSpeechPermissionsWithoutDuplicatePrompts() else {
             print("🎙️ BuddyDictationManager: permissions missing or denied")
+            ClickyDebugLog.write("voice permissions denied source=\(startSource) micStatus=\(AVCaptureDevice.authorizationStatus(for: .audio)) speechStatus=\(SFSpeechRecognizer.authorizationStatus())")
             isPreparingToRecord = false
             return
         }
         guard !Task.isCancelled else {
             print("🎙️ BuddyDictationManager: start cancelled (shortcut released during permission check)")
+            ClickyDebugLog.write("voice start cancelled during permissions source=\(startSource)")
             isPreparingToRecord = false
             return
         }
         guard pendingStartRequestIdentifier == startRequestIdentifier else {
             print("🎙️ BuddyDictationManager: start request superseded")
+            ClickyDebugLog.write("voice start superseded source=\(startSource)")
             isPreparingToRecord = false
             return
         }
@@ -424,7 +437,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         latestRecognizedText = ""
         draftCallbacks = BuddyDictationDraftCallbacks(
             updateDraftText: updateDraftText,
-            submitDraftText: submitDraftText
+            submitDraftText: submitDraftText,
+            emptyTranscript: emptyTranscript
         )
         activeStartSource = startSource
         shouldAutomaticallySubmitFinalDraft = shouldAutomaticallySubmitFinalDraftOnStop
@@ -440,9 +454,12 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         )
         microphoneButtonRecordingStartedAt = nil
         lastRecordedAudioPowerSampleDate = .distantPast
+        hasLoggedFirstTranscriptUpdate = false
+        hasLoggedFirstAudioPowerSample = false
 
         guard !Task.isCancelled else {
             print("🎙️ BuddyDictationManager: start cancelled (shortcut released before recording began)")
+            ClickyDebugLog.write("voice start cancelled before recording source=\(startSource)")
             resetSessionState()
             return
         }
@@ -451,6 +468,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             try await startRecognitionSession()
             guard !Task.isCancelled else {
                 print("🎙️ BuddyDictationManager: start cancelled (shortcut released during session start)")
+                ClickyDebugLog.write("voice start cancelled during session source=\(startSource)")
                 audioEngine.stop()
                 audioEngine.inputNode.removeTap(onBus: 0)
                 activeTranscriptionSession?.cancel()
@@ -462,13 +480,33 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             }
             isPreparingToRecord = false
             print("🎙️ BuddyDictationManager: recognition session started")
+            ClickyDebugLog.write("voice recognition started source=\(startSource)")
         } catch {
             isPreparingToRecord = false
+
+            // Match upstream Clicky behavior: a fast release during token fetch
+            // or a transient websocket socket-close should not leave voice in an
+            // error state. The next press starts a fresh session.
+            let nsError = error as NSError
+            let isCancelledByUser = nsError.code == NSURLErrorCancelled
+                || error is CancellationError
+            let isTransientSocketError = nsError.code == 57
+            if isCancelledByUser || isTransientSocketError {
+                let reason = isCancelledByUser
+                    ? "shortcut released during token fetch"
+                    : "transient socket error"
+                print("🎙️ BuddyDictationManager: start cancelled (\(reason))")
+                ClickyDebugLog.write("voice recognition start ignored reason=\"\(reason)\" error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
+                resetSessionState()
+                return
+            }
+
             lastErrorMessage = userFacingErrorMessage(
                 from: error,
                 fallback: "couldn't start voice input. try again."
             )
             print("❌ BuddyDictationManager: failed to start recognition session (\(transcriptionProvider.displayName)): \(error)")
+            ClickyDebugLog.write("voice recognition failed source=\(startSource) error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
             resetSessionState()
         }
     }
@@ -478,11 +516,13 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         guard activeStartSource == expectedStartSource else {
             isPreparingToRecord = false
+            ClickyDebugLog.write("voice stop ignored expected=\(expectedStartSource) active=\(String(describing: activeStartSource))")
             return
         }
         guard !isFinalizingTranscript else { return }
 
         print("🎙️ BuddyDictationManager: stop requested (\(expectedStartSource))")
+        ClickyDebugLog.write("voice stop requested source=\(expectedStartSource) latestChars=\(latestRecognizedText.count)")
 
         isRecordingFromMicrophoneButton = false
         isRecordingFromKeyboardShortcut = false
@@ -494,11 +534,13 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         audioEngine.stop()
         audioEngine.inputNode.removeTap(onBus: 0)
         activeTranscriptionSession?.requestFinalTranscript()
+        ClickyDebugLog.write("voice final requested fallbackDelay=\(finalTranscriptFallbackDelaySeconds)")
 
         finalizeFallbackWorkItem?.cancel()
         let shouldSubmitFinalDraftWhenFallbackTriggers = shouldAutomaticallySubmitFinalDraft
         let fallbackWorkItem = DispatchWorkItem { [weak self] in
             Task { @MainActor in
+                ClickyDebugLog.write("voice final fallback fired latestChars=\(self?.latestRecognizedText.count ?? 0)")
                 self?.finishCurrentDictationSessionIfNeeded(
                     shouldSubmitFinalDraft: shouldSubmitFinalDraftWhenFallbackTriggers
                 )
@@ -516,18 +558,25 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         activeTranscriptionSession = nil
 
         print("🎙️ BuddyDictationManager: opening transcription provider \(transcriptionProvider.displayName)")
+        ClickyDebugLog.write("voice provider opening name=\(transcriptionProvider.displayName) keyterms=\(buildTranscriptionKeyterms().count)")
 
         let activeTranscriptionSession = try await transcriptionProvider.startStreamingSession(
             keyterms: buildTranscriptionKeyterms(),
             onTranscriptUpdate: { [weak self] transcriptText in
                 Task { @MainActor in
-                    self?.latestRecognizedText = transcriptText
+                    guard let self else { return }
+                    self.latestRecognizedText = transcriptText
+                    if !self.hasLoggedFirstTranscriptUpdate {
+                        self.hasLoggedFirstTranscriptUpdate = true
+                        ClickyDebugLog.write("voice transcript update chars=\(transcriptText.count) text=\"\(Self.debugExcerpt(transcriptText))\"")
+                    }
                 }
             },
             onFinalTranscriptReady: { [weak self] transcriptText in
                 Task { @MainActor in
                     guard let self else { return }
                     self.latestRecognizedText = transcriptText
+                    ClickyDebugLog.write("voice final ready chars=\(transcriptText.count) text=\"\(Self.debugExcerpt(transcriptText))\"")
 
                     if self.isFinalizingTranscript {
                         self.finishCurrentDictationSessionIfNeeded(
@@ -545,9 +594,11 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         self.activeTranscriptionSession = activeTranscriptionSession
         print("🎙️ BuddyDictationManager: provider ready, starting audio engine")
+        ClickyDebugLog.write("voice provider ready name=\(transcriptionProvider.displayName)")
 
         let inputNode = audioEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
+        ClickyDebugLog.write("voice audio input sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount)")
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
@@ -557,6 +608,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         audioEngine.prepare()
         try audioEngine.start()
+        ClickyDebugLog.write("voice audio engine started")
     }
 
     private func handleRecognitionError(_ error: Error) {
@@ -570,6 +622,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             )
         } else {
             print("❌ Buddy dictation error (\(transcriptionProvider.displayName)): \(error)")
+            ClickyDebugLog.write("voice recognition error provider=\(transcriptionProvider.displayName) error=\"\(Self.debugExcerpt(error.localizedDescription))\"")
             lastErrorMessage = userFacingErrorMessage(
                 from: error,
                 fallback: "couldn't transcribe that. try again."
@@ -588,6 +641,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         let finalDraftText = composeDraftText(withTranscribedText: latestRecognizedText)
         let finalTranscriptText = latestRecognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentDraftCallbacks = draftCallbacks
+        ClickyDebugLog.write("voice finish submit=\(shouldSubmitFinalDraft) transcriptChars=\(finalTranscriptText.count) draftChars=\(finalDraftText.count)")
 
         if !shouldSubmitFinalDraft && !finalDraftText.isEmpty {
             currentDraftCallbacks?.updateDraftText(finalDraftText)
@@ -600,8 +654,14 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         resetSessionState()
 
         guard shouldSubmitFinalDraft else { return }
-        guard !finalTranscriptText.isEmpty else { return }
+        guard !finalTranscriptText.isEmpty else {
+            ClickyDebugLog.write("voice submit skipped empty transcript")
+            lastErrorMessage = "I didn't catch that. Try again."
+            currentDraftCallbacks?.emptyTranscript()
+            return
+        }
 
+        ClickyDebugLog.write("voice submitting transcript=\"\(Self.debugExcerpt(finalDraftText))\"")
         currentDraftCallbacks?.submitDraftText(finalDraftText)
     }
 
@@ -628,6 +688,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
     private func resetSessionState() {
         pendingStartRequestIdentifier = UUID()
+        finalizeFallbackWorkItem?.cancel()
+        finalizeFallbackWorkItem = nil
         activeTranscriptionSession = nil
         draftCallbacks = nil
         activeStartSource = nil
@@ -647,6 +709,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         )
         microphoneButtonRecordingStartedAt = nil
         lastRecordedAudioPowerSampleDate = .distantPast
+        hasLoggedFirstTranscriptUpdate = false
+        hasLoggedFirstAudioPowerSample = false
     }
 
     private func buildTranscriptionKeyterms() -> [String] {
@@ -708,6 +772,10 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 self.currentAudioPowerLevel * 0.72
             )
             self.currentAudioPowerLevel = smoothedAudioPowerLevel
+            if !self.hasLoggedFirstAudioPowerSample {
+                self.hasLoggedFirstAudioPowerSample = true
+                ClickyDebugLog.write("voice audio firstPower rms=\(rootMeanSquare) boosted=\(boostedLevel)")
+            }
 
             let now = Date()
             if now.timeIntervalSince(self.lastRecordedAudioPowerSampleDate)
@@ -791,6 +859,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             currentPermissionProblem = nil
+            ClickyDebugLog.write("voice mic permission authorized")
             return true
         case .notDetermined:
             let isGranted = await withCheckedContinuation { continuation in
@@ -799,12 +868,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 }
             }
             currentPermissionProblem = isGranted ? nil : .microphoneAccessDenied
+            ClickyDebugLog.write("voice mic permission requested granted=\(isGranted)")
             return isGranted
         case .denied, .restricted:
             currentPermissionProblem = .microphoneAccessDenied
+            ClickyDebugLog.write("voice mic permission denied status=\(AVCaptureDevice.authorizationStatus(for: .audio))")
             return false
         @unknown default:
             currentPermissionProblem = .microphoneAccessDenied
+            ClickyDebugLog.write("voice mic permission unknown status=\(AVCaptureDevice.authorizationStatus(for: .audio))")
             return false
         }
     }
@@ -862,5 +934,16 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
 
         return fallback
+    }
+
+    private static func debugExcerpt(_ text: String, maxLength: Int = 96) -> String {
+        let singleLineText = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\"", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard singleLineText.count > maxLength else { return singleLineText }
+        let endIndex = singleLineText.index(singleLineText.startIndex, offsetBy: maxLength)
+        return String(singleLineText[..<endIndex]) + "..."
     }
 }

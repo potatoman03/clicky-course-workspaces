@@ -30,7 +30,10 @@ final class ElevenLabsTTSClient {
 
     /// Sends `text` to ElevenLabs TTS and plays the resulting audio.
     /// Throws on network or decoding errors. Cancellation-safe.
-    func speakText(_ text: String) async throws {
+    func speakText(
+        _ text: String,
+        onPlaybackStarted: (() -> Void)? = nil
+    ) async throws {
         var request = URLRequest(url: proxyURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -66,6 +69,17 @@ final class ElevenLabsTTSClient {
         self.audioPlayer = player
         player.play()
         print("🔊 ElevenLabs TTS: playing \(data.count / 1024)KB audio")
+
+        onPlaybackStarted?()
+
+        while player.isPlaying {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        if self.audioPlayer === player {
+            self.audioPlayer = nil
+        }
     }
 
     /// Whether TTS audio is currently playing back.

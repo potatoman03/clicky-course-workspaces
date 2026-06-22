@@ -63,6 +63,7 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
             print("⚠️ Global push-to-talk: couldn't create CGEvent tap")
+            ClickyDebugLog.write("shortcut event tap failed")
             return
         }
 
@@ -73,6 +74,7 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
         ) else {
             CFMachPortInvalidate(globalEventTap)
             print("⚠️ Global push-to-talk: couldn't create event tap run loop source")
+            ClickyDebugLog.write("shortcut runloop source failed")
             return
         }
 
@@ -81,6 +83,7 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
 
         CFRunLoopAddSource(CFRunLoopGetMain(), globalEventTapRunLoopSource, .commonModes)
         CGEvent.tapEnable(tap: globalEventTap, enable: true)
+        ClickyDebugLog.write("shortcut monitor started")
     }
 
     func stop() {
@@ -95,6 +98,8 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
             CFMachPortInvalidate(globalEventTap)
             self.globalEventTap = nil
         }
+
+        ClickyDebugLog.write("shortcut monitor stopped")
     }
 
     private func handleGlobalEventTap(
@@ -105,6 +110,7 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
             if let globalEventTap {
                 CGEvent.tapEnable(tap: globalEventTap, enable: true)
             }
+            ClickyDebugLog.write("shortcut event tap reenabled reason=\(eventType.rawValue)")
             return Unmanaged.passUnretained(event)
         }
 
@@ -121,9 +127,11 @@ final class GlobalPushToTalkShortcutMonitor: ObservableObject {
             break
         case .pressed:
             isShortcutCurrentlyPressed = true
+            ClickyDebugLog.write("shortcut pressed key=\(eventKeyCode) flags=\(event.flags.rawValue)")
             shortcutTransitionPublisher.send(.pressed)
         case .released:
             isShortcutCurrentlyPressed = false
+            ClickyDebugLog.write("shortcut released key=\(eventKeyCode) flags=\(event.flags.rawValue)")
             shortcutTransitionPublisher.send(.released)
         }
 
